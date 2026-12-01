@@ -270,7 +270,17 @@ def repair_sql_column_names(sql: str, conn) -> str:
             return next(iter(candidates))
         return word
 
-    return re.sub(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", _replace_ident, sql)
+    sql_repaired = re.sub(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", _replace_ident, sql)
+
+    # Contextual alias repair when the LLM writes 'department' or 'branch' on the wrong table
+    sql_lower = sql_repaired.lower()
+    if "students_all_200" in sql_lower and "attendance_" not in sql_lower and "cie_marks_200_students" not in sql_lower:
+        sql_repaired = re.sub(r"\bdepartment\b", "department_code", sql_repaired, flags=re.IGNORECASE)
+        sql_repaired = re.sub(r"\bbranch\b", "department_code", sql_repaired, flags=re.IGNORECASE)
+    elif "cie_marks_200_students" in sql_lower and "students_all_200" not in sql_lower and "attendance_" not in sql_lower:
+        sql_repaired = re.sub(r"\bdepartment(?:_code)?\b", "branch", sql_repaired, flags=re.IGNORECASE)
+
+    return sql_repaired
 
 
 def build_schema_context(
@@ -297,11 +307,13 @@ def build_schema_context(
     table_notes = {
         "students_all_200": (
             "200 Sem-3 students (USNs 1RV25..., joinable with attendance_* on usn). "
+            "There is NO 'department' or 'branch' column here — use 'department_code' or 'program' for student department/branch. "
             "department_code: 'CI'=AIML, 'CS'=CSE, 'CD'=Data Science, 'CY'=Cyber Security."
         ),
         "cie_marks_200_students": (
             "200 Sem-3 students (USNs 1RV25..., joinable with students_all_200 and attendance_* on usn). "
-            "Contains branch ('AIML','CD','CSE','CY'), Q1-Q8 scores, CO/PO tags, EL score, total_cie_marks."
+            "There is NO 'department' column here — use 'branch' ('AIML','CD','CSE','CY') for student department/branch. "
+            "Contains Q1-Q8 scores, CO/PO tags, EL score, total_cie_marks."
         ),
     }
 
