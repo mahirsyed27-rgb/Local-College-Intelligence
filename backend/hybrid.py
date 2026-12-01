@@ -385,11 +385,19 @@ def run_rag(question: str, role: str, k: int = 6) -> dict:
         "with", "from", "that", "this", "which", "students", "student", "compared",
     }}
 
+    is_broad_syllabus = bool(re.search(
+        r"\b(all\s+subject|all\s+course|main\s+syllabus|full\s+syllabus|entire\s+syllabus)\b",
+        question,
+        re.IGNORECASE,
+    ))
     scored = []
     for doc, m, d in zip(docs, metas, dists):
-        hay = f"{m.get('source', '')} {m.get('section', '')} {doc[:300]}".lower()
+        src_l = m.get("source", "").lower()
+        hay = f"{src_l} {m.get('section', '')} {doc[:300]}".lower()
         hits = sum(1 for tok in q_tokens if tok in hay)
         adj_score = d - min(hits * 0.03, 0.25)
+        if is_broad_syllabus and src_l.startswith(("scheme_", "24_scheme")):
+            adj_score -= 0.18
         scored.append((adj_score, doc, m, d))
 
     scored.sort(key=lambda x: x[0])
@@ -506,6 +514,7 @@ def synthesize(
         "- NEVER output [SQL: ...] or raw SQL code blocks in your answer — SQL is already displayed separately in the UI dropdown.\n"
         "- If one source (SQL or Documents) returned 0 rows or is unavailable, STILL answer using the other source that IS available and explicitly mention the 0-row / unavailable part.\n"
         "- Never misattribute SQL rows to an unsupported part of the question: if a requested field (such as fee payment status) is not in the database/tables (e.g. student_status only shows 'Active'), explicitly state that fee payment records are not available in the database and report the returned rows ONLY for the condition they actually match.\n"
+        "- If the question asks for a broad overview (e.g. 'all subjects' or 'main syllabus') and Document Context contains syllabus/scheme excerpts, summarize the subjects and units that ARE present in the context (and note that individual subjects can be asked by name for full unit details) — NEVER say 'I could not find this in the available data.' when relevant syllabus/scheme chunks are present.\n"
         "- Only say 'I could not find this in the available data.' if NEITHER source contains relevant information.\n"
         "- Never invent numbers, dates, or rules.\n"
         "- If the SQL result has 15 or fewer rows, list every qualifying row. If it has more than 15 rows, state the exact total count and summarize/highlight key subsets (e.g., those below 75% vs 75–84%) rather than cutting off mid-list — the full table is already shown below.\n"
