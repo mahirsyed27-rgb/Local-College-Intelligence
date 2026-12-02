@@ -234,9 +234,9 @@ def route_query(
         f"Available SQL tables (student records, marks, attendance): {sql_hint}\n"
         "Available documents (RAG): regulations, attendance policy, handbooks, circulars, syllabi, fee policies, hostel info.\n"
         "Routes:\n"
-        "- SQL_ONLY: queries asking for specific student/course rows, counts, averages, or rankings from the SQL tables.\n"
-        "- RAG_ONLY: policy/rule/syllabus/advice/casual/how-to questions (e.g. 'how do I maintain attendance' -> RAG_ONLY).\n"
-        "- HYBRID: queries needing BOTH SQL student/marks/attendance data AND policy/document rules.\n\n"
+        "- SQL_ONLY: ONLY when querying stored rows, counts, averages, or rankings from the SQLite tables (students_all_200, cie_marks_200_students, attendance_*) and NO policy/document rule is needed.\n"
+        "- RAG_ONLY: policy, regulation, syllabus, advice, casual, or personal what-if/math questions where the user gives their own numbers (e.g. 'attended 12 out of 20, total 37, how many can I bunk?') and does NOT ask to query stored database rows.\n"
+        "- HYBRID: when the question needs BOTH stored SQLite records AND policy/document rules.\n\n"
         f"Keyword confidence hint: {kw_hint} (override this if the user's actual intent clearly differs).\n"
         "Return ONLY JSON with one key 'route': 'SQL_ONLY', 'RAG_ONLY', or 'HYBRID'.\n\n"
         f"{history_block}"
@@ -561,9 +561,9 @@ def synthesize(
             "/no_think You are a helpful, friendly institutional AI assistant for RVCE, Bengaluru.\n"
             "Respond naturally, clearly, and helpfully to the user's message using any relevant RVCE context below.\n"
             "Rules:\n"
-            "- If document context is provided, ground any RVCE rules/thresholds in it (e.g. 85% attendance requirement, 75% condonation floor) and cite sources as [filename › section].\n"
-            "- You may give practical, common-sense guidance or simple math based on those rules (e.g. keeping absences within 15% of classes to stay at or above 85%), without inventing fake RVCE policies or student data.\n"
-            "- Keep the reply concise and conversational.\n"
+            "- If document context is provided, ground any RVCE rules/thresholds in it and cite sources as [filename › section].\n"
+            "- For attendance-bunk/skip math with given numbers (attended, held, total): compute step-by-step: remaining = total - held; max_possible = attended + remaining; min_for_85 = ceil(0.85 * total); skippable_for_85 = max(0, max_possible - min_for_85). If max_possible < min_for_85, clearly state 0 classes can be bunked for 85% and also check the 75% condonation floor: min_for_75 = ceil(0.75 * total), skippable_for_75 = max(0, max_possible - min_for_75).\n"
+            "- Keep the reply concise, use plain text for math (no LaTeX blocks), and finish cleanly.\n"
             f"{combined_context}\n\n"
             f"{history_block}"
             f"Question ({role}): {question}\n\n"
@@ -601,7 +601,7 @@ def synthesize(
             model=model,
             temperature=0.0,
             seed=42,
-            num_predict=320,
+            num_predict=480,
             num_ctx=3072,
         ):
             if t_first is None:
