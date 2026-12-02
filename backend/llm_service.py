@@ -251,12 +251,20 @@ def repair_sql_column_names(sql: str, conn) -> str:
             ).fetchall()
         ]
         norm_map: dict[str, set[str]] = {}
+        table_cols: dict[str, set[str]] = {}
+        table_norm: dict[str, dict[str, set[str]]] = {}
         all_cols: set[str] = set()
         for tbl in tables:
+            t_cols: set[str] = set()
+            t_norm: dict[str, set[str]] = {}
             for col_info in conn.execute(f'PRAGMA table_info("{tbl}");').fetchall():
                 col = col_info[1]
                 all_cols.add(col)
+                t_cols.add(col)
                 norm_map.setdefault(_norm(col), set()).add(col)
+                t_norm.setdefault(_norm(col), set()).add(col)
+            table_cols[tbl.lower()] = t_cols
+            table_norm[tbl.lower()] = t_norm
     except sqlite3.Error:
         return sql
 
@@ -272,7 +280,67 @@ def repair_sql_column_names(sql: str, conn) -> str:
 
     sql_repaired = re.sub(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", _replace_ident, sql)
 
-    # Contextual alias repair when the LLM writes 'department' or 'branch' on the wrong table
+    # Alias-aware repair for multi-table JOINs (e.g. s.branch -> s.department_code, s.total_cie_marks -> c.total_cie_marks)
+    _sql_kw = {"where", "on", "group", "order", "having", "limit", "union", "join", "left", "right", "inner", "outer", "cross", "set", "values", "as", "using"}
+    alias_to_table: dict[str, str] = {}
+    for m in re.finditer(
+        r"\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
+        sql_repaired,
+        re.IGNORECASE,
+    ):
+        tbl_name = m.group(1).lower()
+        if tbl_name not in table_cols:
+            continue
+        alias_to_table[tbl_name] = tbl_name
+        raw_alias = m.group(2)
+        if raw_alias and raw_alias.lower() not in _sql_kw:
+            alias_to_table[raw_alias.lower()] = tbl_name
+
+    _synonyms: dict[str, dict[str, str]] = {
+        "students_all_200": {
+            "branch": "department_code",
+            "department": "department_code",
+            "dept": "department_code",
+            "cgpa": "current_cgpa",
+            "name": "student_name",
+        },
+        "cie_marks_200_students": {
+            "department": "branch",
+            "department_code": "branch",
+            "dept": "branch",
+            "name": "student_name",
+        },
+    }
+
+    if alias_to_table:
+        def _repair_qualified(match: re.Match) -> str:
+            alias, col = match.group(1), match.group(2)
+            tbl = alias_to_table.get(alias.lower())
+            if not tbl:
+                return match.group(0)
+            cols_for_tbl = table_cols.get(tbl, set())
+            if col in cols_for_tbl:
+                return match.group(0)
+            syn = _synonyms.get(tbl, {}).get(col.lower())
+            if syn and syn in cols_for_tbl:
+                return f"{alias}.{syn}"
+            t_cands = table_norm.get(tbl, {}).get(_norm(col))
+            if t_cands and len(t_cands) == 1:
+                return f"{alias}.{next(iter(t_cands))}"
+            # If col belongs to exactly one other joined table in this query, switch the alias
+            other_hits = [
+                (a, c)
+                for a, t in alias_to_table.items()
+                if t != tbl and a != t and col in table_cols.get(t, set())
+                for c in (col,)
+            ]
+            if len(other_hits) == 1:
+                return f"{other_hits[0][0]}.{other_hits[0][1]}"
+            return match.group(0)
+
+        sql_repaired = re.sub(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)\b", _repair_qualified, sql_repaired)
+
+    # Contextual alias repair when the LLM writes 'department' or 'branch' on single-table queries
     sql_lower = sql_repaired.lower()
     if "students_all_200" in sql_lower and "attendance_" not in sql_lower and "cie_marks_200_students" not in sql_lower:
         sql_repaired = re.sub(r"\bdepartment\b", "department_code", sql_repaired, flags=re.IGNORECASE)
