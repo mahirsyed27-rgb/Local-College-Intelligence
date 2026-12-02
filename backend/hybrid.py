@@ -60,8 +60,17 @@ def _get_db():
     return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
 
 
+_SCHEMA_CACHE: dict[str, tuple[float, list[str], str]] = {}
+_SCHEMA_CACHE_TTL_S = 60.0
+
+
 def _get_schema(role: str = "admin", usn: str | None = None) -> tuple[list[str], str]:
     """Return (table_names, schema_text) with sample rows and distinct categorical values."""
+    if role != "student":
+        cached = _SCHEMA_CACHE.get(role)
+        if cached and (time.monotonic() - cached[0]) < _SCHEMA_CACHE_TTL_S:
+            return cached[1], cached[2]
+
     conn = _get_db()
     sample_conn = None
     allowed_tables = None
@@ -72,7 +81,10 @@ def _get_schema(role: str = "admin", usn: str | None = None) -> tuple[list[str],
                 sample_conn = sql_access.open_for_role("student", usn)
             except PermissionError:
                 return [], ""
-        return llm_service.build_schema_context(conn, allowed_tables=allowed_tables, sample_conn=sample_conn)
+        tables, schema = llm_service.build_schema_context(conn, allowed_tables=allowed_tables, sample_conn=sample_conn)
+        if role != "student":
+            _SCHEMA_CACHE[role] = (time.monotonic(), tables, schema)
+        return tables, schema
     finally:
         if sample_conn is not None:
             sample_conn.close()
@@ -148,6 +160,20 @@ def _has_word(text: str, phrase: str) -> bool:
     return bool(re.search(r"\b" + re.escape(phrase) + r"\b", text))
 
 
+_ADVISORY_RE = re.compile(
+    r"\b(how\s+(?:do|can|should|to)\s+i|can\s+i|should\s+i|what\s+if\s+i|bunk|skip\s+class|maintain\s+my|tips?\s+for|advice)\b",
+    re.IGNORECASE,
+)
+_AGG_OR_LIST_RE = re.compile(
+    r"\b(list|count|how\s+many|average|avg|sum|total|top\s+\d+|highest|lowest|compare|show\s+me|who\s+all|which\s+students)\b",
+    re.IGNORECASE,
+)
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|hii+|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|bye|ok|okay)[!.\s?]*$",
+    re.IGNORECASE,
+)
+
+
 def route_query(
     question: str,
     tables: list[str],
@@ -155,52 +181,77 @@ def route_query(
     history: list[dict] | None = None,
 ) -> str:
     """
-    Fast query routing: evaluates word-boundary deterministic signals (<1ms).
-    Falls back to LLM classification only for ambiguous queries.
+    Hybrid query router combining deterministic keyword confidence signals
+    with local LLM intent classification:
+      - High-confidence fast paths (<1ms) for unmistakable SQL/RAG/greeting queries.
+      - For advisory, casual, or ambiguous queries, passes the keyword signal as
+        a confidence hint and lets the local LLM choose the best route.
     """
+    if _GREETING_RE.match(question):
+        return RAG_ONLY
+
     q_lower = question.lower()
     # Check concrete SQL entities (or table names)
-    has_entity = any(_has_word(q_lower, sig) for sig in _DATA_ENTITY_SIGNALS) or any(
-        _has_word(q_lower, t.lower()) for t in tables
-    ) or ("1rv" in q_lower)
+    has_explicit_id_or_table = (
+        ("1rv" in q_lower)
+        or any(_has_word(q_lower, t.lower()) for t in tables)
+        or _has_word(q_lower, "usn")
+    )
+    has_entity = any(_has_word(q_lower, sig) for sig in _DATA_ENTITY_SIGNALS) or has_explicit_id_or_table
     # 'attendance' counts as data when asking about actual student/course attendance, not pure policy
     is_pure_att_policy = any(
         p in q_lower for p in ("minimum attendance", "attendance policy", "attendance requirement", "attendance required")
     )
     has_att_data = _has_word(q_lower, "attendance") and not is_pure_att_policy
     has_data = has_entity or has_att_data
-
-    # Pure scheme/policy/placement questions without student/table entities shouldn't force SQL
     has_doc = any(_has_word(q_lower, sig) for sig in _DOC_SIGNALS)
-    # 'department' or 'dept' alone with 'students' is SQL_ONLY; don't let generic words hijack SQL_ONLY
-    if has_data and has_doc:
-        return HYBRID
-    if has_data and not has_doc:
-        return SQL_ONLY
-    if has_doc and not has_data:
+    is_advisory = bool(_ADVISORY_RE.search(question)) and not has_explicit_id_or_table
+
+    # 1. High-confidence fast paths (0ms)
+    if has_explicit_id_or_table and not is_advisory:
+        return HYBRID if has_doc else SQL_ONLY
+    if has_data and _AGG_OR_LIST_RE.search(question) and not is_advisory:
+        return HYBRID if has_doc else SQL_ONLY
+    if has_doc and not has_data and any(
+        _has_word(q_lower, w) for w in ("syllabus", "syllabi", "co-po", "circular", "handbook", "regulation", "regulations")
+    ):
         return RAG_ONLY
 
-    # Fallback path: call LLM only for ambiguous/unrecognized queries
+    # 2. Keyword confidence hint for the local LLM router
+    if is_advisory:
+        kw_hint = "RAG_ONLY (advisory/how-to question — use policy documents, NOT a student table dump)"
+    elif has_data and has_doc:
+        kw_hint = "HYBRID"
+    elif has_data:
+        kw_hint = "SQL_ONLY"
+    else:
+        kw_hint = "RAG_ONLY"
+
     sql_hint = ", ".join(tables) if tables else "none"
     history_block = llm_service.format_history(history, max_turns=2)
     prompt = (
         "/no_think Classify the user question for an institutional AI system.\n\n"
-        f"Available SQL tables: {sql_hint}\n"
-        "Available documents: regulations, handbooks, circulars, syllabi, fee policies, hostel info.\n\n"
-        "Return ONLY JSON with one key 'route': exactly 'SQL_ONLY', 'RAG_ONLY', or 'HYBRID'.\n\n"
+        f"Available SQL tables (student records, marks, attendance): {sql_hint}\n"
+        "Available documents (RAG): regulations, attendance policy, handbooks, circulars, syllabi, fee policies, hostel info.\n"
+        "Routes:\n"
+        "- SQL_ONLY: queries asking for specific student/course rows, counts, averages, or rankings from the SQL tables.\n"
+        "- RAG_ONLY: policy/rule/syllabus/advice/casual/how-to questions (e.g. 'how do I maintain attendance' -> RAG_ONLY).\n"
+        "- HYBRID: queries needing BOTH SQL student/marks/attendance data AND policy/document rules.\n\n"
+        f"Keyword confidence hint: {kw_hint} (override this if the user's actual intent clearly differs).\n"
+        "Return ONLY JSON with one key 'route': 'SQL_ONLY', 'RAG_ONLY', or 'HYBRID'.\n\n"
         f"{history_block}"
         f"Question: {question}\n\n"
         'JSON:'
     )
 
-    route = RAG_ONLY
+    route = RAG_ONLY if is_advisory else (HYBRID if (has_data and has_doc) else (SQL_ONLY if has_data else RAG_ONLY))
     try:
         result = llm_service.generate(
             prompt=prompt,
             model=model,
             temperature=0.0,
-            num_predict=20,
-            num_ctx=1024,
+            num_predict=18,
+            num_ctx=768,
         )
         raw = result.get("response", "").strip()
         m = re.search(r'\{.*?"route"\s*:\s*"(SQL_ONLY|RAG_ONLY|HYBRID)".*?\}', raw, re.DOTALL)
@@ -212,7 +263,7 @@ def route_query(
                     route = label
                     break
     except Exception:
-        route = RAG_ONLY
+        pass
 
     return route
 
@@ -504,27 +555,42 @@ def synthesize(
     }.get(route, "Answer from the provided context.")
 
     history_block = llm_service.format_history(history, max_turns=6)
-    prompt = (
-        "/no_think You are an institutional AI assistant for RVCE, Bengaluru.\n"
-        "Answer ONLY from the context and previous turns in this chat provided below. Do not use any external knowledge.\n\n"
-        "Rules:\n"
-        "- Cite document sources as [filename › section] when you use them.\n"
-        "- Focus ONLY on the current Question; if the user switched to a new course/topic compared to earlier turns, do NOT carry over course codes or syllabus details from the old course.\n"
-        "- Department code mapping in SQL results: 'CI' = AIML / CSE (AI & ML), 'CS' = CSE, 'CD' = Data Science / Computer Science & Design, 'CY' = Cyber Security. When SQL filters by department_code = 'CI', treat that result as the AIML department.\n"
-        "- NEVER output [SQL: ...] or raw SQL code blocks in your answer — SQL is already displayed separately in the UI dropdown.\n"
-        "- If one source (SQL or Documents) returned 0 rows or is unavailable, STILL answer using the other source that IS available and explicitly mention the 0-row / unavailable part.\n"
-        "- Never misattribute SQL rows to an unsupported part of the question: if a requested field (such as fee payment status) is not in the database/tables (e.g. student_status only shows 'Active'), explicitly state that fee payment records are not available in the database and report the returned rows ONLY for the condition they actually match.\n"
-        "- If the question asks for a broad overview (e.g. 'all subjects' or 'main syllabus') and Document Context contains syllabus/scheme excerpts, summarize the subjects and units that ARE present in the context (and note that individual subjects can be asked by name for full unit details) — NEVER say 'I could not find this in the available data.' when relevant syllabus/scheme chunks are present.\n"
-        "- Only say 'I could not find this in the available data.' if NEITHER source contains relevant information.\n"
-        "- Never invent numbers, dates, or rules.\n"
-        "- If the SQL result has 15 or fewer rows, list every qualifying row. If it has more than 15 rows, state the exact total count and summarize/highlight key subsets (e.g., those below 75% vs 75–84%) rather than cutting off mid-list — the full table is already shown below.\n"
-        f"- {route_instruction}\n"
-        "- Be direct and concise: answer immediately in 3–6 sentences or bullet points without filler preamble (e.g. do not write 'To answer the question, I will first...').\n"
-        f"{combined_context}\n\n"
-        f"{history_block}"
-        f"Question ({role}): {question}\n\n"
-        "Answer:"
-    )
+    is_casual = bool(_GREETING_RE.match(question) or _ADVISORY_RE.search(question))
+    if is_casual:
+        prompt = (
+            "/no_think You are a helpful, friendly institutional AI assistant for RVCE, Bengaluru.\n"
+            "Respond naturally, clearly, and helpfully to the user's message using any relevant RVCE context below.\n"
+            "Rules:\n"
+            "- If document context is provided, ground any RVCE rules/thresholds in it (e.g. 85% attendance requirement, 75% condonation floor) and cite sources as [filename › section].\n"
+            "- You may give practical, common-sense guidance or simple math based on those rules (e.g. keeping absences within 15% of classes to stay at or above 85%), without inventing fake RVCE policies or student data.\n"
+            "- Keep the reply concise and conversational.\n"
+            f"{combined_context}\n\n"
+            f"{history_block}"
+            f"Question ({role}): {question}\n\n"
+            "Answer:"
+        )
+    else:
+        prompt = (
+            "/no_think You are an institutional AI assistant for RVCE, Bengaluru.\n"
+            "Answer ONLY from the context and previous turns in this chat provided below. Do not use any external knowledge.\n\n"
+            "Rules:\n"
+            "- Cite document sources as [filename › section] when you use them.\n"
+            "- Focus ONLY on the current Question; if the user switched to a new course/topic compared to earlier turns, do NOT carry over course codes or syllabus details from the old course.\n"
+            "- Department code mapping in SQL results: 'CI' = AIML / CSE (AI & ML), 'CS' = CSE, 'CD' = Data Science / Computer Science & Design, 'CY' = Cyber Security. When SQL filters by department_code = 'CI', treat that result as the AIML department.\n"
+            "- NEVER output [SQL: ...] or raw SQL code blocks in your answer — SQL is already displayed separately in the UI dropdown.\n"
+            "- If one source (SQL or Documents) returned 0 rows or is unavailable, STILL answer using the other source that IS available and explicitly mention the 0-row / unavailable part.\n"
+            "- Never misattribute SQL rows to an unsupported part of the question: if a requested field (such as fee payment status) is not in the database/tables (e.g. student_status only shows 'Active'), explicitly state that fee payment records are not available in the database and report the returned rows ONLY for the condition they actually match.\n"
+            "- If the question asks for a broad overview (e.g. 'all subjects' or 'main syllabus') and Document Context contains syllabus/scheme excerpts, summarize the subjects and units that ARE present in the context (and note that individual subjects can be asked by name for full unit details) — NEVER say 'I could not find this in the available data.' when relevant syllabus/scheme chunks are present.\n"
+            "- Only say 'I could not find this in the available data.' if NEITHER source contains relevant information.\n"
+            "- Never invent numbers, dates, or rules.\n"
+            "- If the SQL result has 15 or fewer rows, list every qualifying row. If it has more than 15 rows, state the exact total count and summarize/highlight key subsets (e.g., those below 75% vs 75–84%) rather than cutting off mid-list — the full table is already shown below.\n"
+            f"- {route_instruction}\n"
+            "- Be direct and concise: answer immediately in 3–6 sentences or bullet points without filler preamble (e.g. do not write 'To answer the question, I will first...').\n"
+            f"{combined_context}\n\n"
+            f"{history_block}"
+            f"Question ({role}): {question}\n\n"
+            "Answer:"
+        )
 
     t_s0 = time.perf_counter()
     t_first = None
@@ -777,18 +843,21 @@ def ask(
 
     tables, schema = _get_schema(role=role, usn=usn)
 
-    # ── 1. Route classification ───────────────────────────────────────────────
+    # ── 1. Route classification (0ms fast-path for pure greetings) ───────────
     t_r0 = time.perf_counter()
-    rag_query = llm_service.contextualize_search_query(question, history, model=model)
-    route = route_query(rag_query if history else question, tables, model, history=history)
+    is_greeting = bool(_GREETING_RE.match(question))
+    rag_query = question if is_greeting else llm_service.contextualize_search_query(question, history, model=model)
+    route = RAG_ONLY if is_greeting else route_query(rag_query if history else question, tables, model, history=history)
     route_ms = round((time.perf_counter() - t_r0) * 1000.0, 2)
 
-    # ── 2. Run sub-tasks (SQL and/or RAG; parallel when HYBRID) ──────────────
+    # ── 2. Run sub-tasks (SQL and/or RAG) ────────────────────────────────────
     sql_data: dict | None = None
     rag_data: dict | None = None
     vector_search_ms = 0.0
 
-    if route == HYBRID:
+    if is_greeting:
+        rag_data = {"chunks": [], "sources": [], "error": None}
+    elif route == HYBRID:
         t_v0 = time.perf_counter()
         rag_data = run_rag(rag_query, role)
         vector_search_ms = round((time.perf_counter() - t_v0) * 1000.0, 2)
