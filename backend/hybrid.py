@@ -364,25 +364,52 @@ def run_sql(
     stmts = [llm_service.repair_sql_column_names(s, conn) for s in stmts]
     conn.close()
     sql = "; ".join(stmts)
+    def _exec_stmts(stmt_list: list[str]) -> pd.DataFrame:
+        if len(stmt_list) == 1:
+            cols, rows = sql_access.execute_readonly_sql(stmt_list[0], role, usn)
+            return pd.DataFrame(rows, columns=cols)
+        combined_rows: list[dict] = []
+        for idx, stmt in enumerate(stmt_list, 1):
+            c_i, r_i = sql_access.execute_readonly_sql(stmt, role, usn)
+            for row in r_i:
+                combined_rows.append({"query_part": idx, **dict(zip(c_i, row))})
+        return pd.DataFrame(combined_rows)
+
     t_exec0 = time.perf_counter()
     try:
-        if len(stmts) == 1:
-            cols, rows = sql_access.execute_readonly_sql(stmts[0], role, usn)
-            df = pd.DataFrame(rows, columns=cols)
-        else:
-            combined_rows: list[dict] = []
-            for idx, stmt in enumerate(stmts, 1):
-                c_i, r_i = sql_access.execute_readonly_sql(stmt, role, usn)
-                for row in r_i:
-                    combined_rows.append({"query_part": idx, **dict(zip(c_i, row))})
-            df = pd.DataFrame(combined_rows)
+        df = _exec_stmts(stmts)
     except PermissionError as e:
         return {"sql": None, "result": [], "columns": [], "row_count": 0, "error": str(e),
                 "sql_generation_ms": sql_gen_ms, "sql_execution_ms": round((time.perf_counter() - t_exec0) * 1000.0, 2)}
     except Exception as e:
-        return {"sql": sql, "result": [], "columns": [], "row_count": 0,
-                "error": f"SQL execution failed: {e}",
-                "sql_generation_ms": sql_gen_ms, "sql_execution_ms": round((time.perf_counter() - t_exec0) * 1000.0, 2)}
+        # 1-shot self-correction retry when SQLite reports missing column / syntax / table error
+        retry_prompt = (
+            f"/no_think SQLite expert. Fix the SQL below based on the schema and SQLite error.\n"
+            f"Output ONLY the corrected SELECT SQL query — no explanation, no markdown.\n\n"
+            f"Tables:\n{schema}\n\n"
+            f"Question: {question}\n"
+            f"Failed SQL: {sql}\n"
+            f"SQLite error: {e}\n"
+            f"Hint: If a column belongs to another table (e.g. admission_type/department_code/hostel_status in students_all_200, or total_cie_marks in cie_marks_200_students), JOIN on usn.\n\n"
+            "Corrected SQL:"
+        )
+        try:
+            retry_res = llm_service.generate(
+                prompt=retry_prompt, model=model, temperature=0.0, seed=42, num_predict=600, num_ctx=4096
+            )
+            retry_sql = _extract_sql(retry_res.get("response", "").strip())
+            retry_stmts = [s for s in _split_sql_statements(retry_sql) if re.match(r"^(SELECT|WITH)\b", s.strip(), re.IGNORECASE)]
+            if not retry_stmts or not _is_safe_sql(retry_sql) or not all(_is_safe_sql(s) for s in retry_stmts):
+                raise RuntimeError(f"SQL execution failed: {e}")
+            conn = _get_db()
+            retry_stmts = [llm_service.repair_sql_column_names(s, conn) for s in retry_stmts]
+            conn.close()
+            sql = "; ".join(retry_stmts)
+            df = _exec_stmts(retry_stmts)
+        except Exception as e2:
+            return {"sql": sql, "result": [], "columns": [], "row_count": 0,
+                    "error": f"SQL execution failed: {e2}",
+                    "sql_generation_ms": sql_gen_ms, "sql_execution_ms": round((time.perf_counter() - t_exec0) * 1000.0, 2)}
     sql_exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 2)
 
     # Drop accidental string-literal policy columns emitted by the SQL generator (e.g. `'attendance__ below 75%...'`)
@@ -512,8 +539,13 @@ def synthesize(
         divider = "-" * len(header)
         rendered_rows = []
         total_chars = 0
+        def _fmt_cell(v):
+            if isinstance(v, float):
+                return str(int(v)) if v.is_integer() else f"{v:.2f}"
+            return str(v)
+
         for row in rows[:120]:
-            line = " | ".join(str(row.get(c, "")) for c in cols)
+            line = " | ".join(_fmt_cell(row.get(c, "")) for c in cols)
             if total_chars + len(line) > 6000:
                 break
             rendered_rows.append(line)
@@ -583,6 +615,7 @@ def synthesize(
             "- If the question asks for a broad overview (e.g. 'all subjects' or 'main syllabus') and Document Context contains syllabus/scheme excerpts, summarize the subjects and units that ARE present in the context (and note that individual subjects can be asked by name for full unit details) — NEVER say 'I could not find this in the available data.' when relevant syllabus/scheme chunks are present.\n"
             "- Only say 'I could not find this in the available data.' if NEITHER source contains relevant information.\n"
             "- Never invent numbers, dates, or rules.\n"
+            "- When comparing numbers or answering a yes/no comparison (e.g. 'Are X scoring better than Y?'), ALWAYS state each group's exact numeric value from the SQL table first and compare them strictly (> / <) — NEVER blindly agree with a leading yes/no question.\n"
             "- If the SQL result has 15 or fewer rows, list every qualifying row. If it has more than 15 rows, state the exact total count and summarize/highlight key subsets (e.g., those below 75% vs 75–84%) rather than cutting off mid-list — the full table is already shown below.\n"
             f"- {route_instruction}\n"
             "- Be direct and concise: answer immediately in 3–6 sentences or bullet points without filler preamble (e.g. do not write 'To answer the question, I will first...').\n"
